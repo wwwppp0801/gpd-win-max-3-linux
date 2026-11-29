@@ -1,0 +1,13 @@
+[Unit]
+Description=GPD 功耗控制：唤醒后重新应用功耗上限
+ConditionPathExists=/var/lib/gpd-tdp/autostart
+ConditionPathExists=/var/lib/gpd-tdp/state
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/local/libexec/gpd-tdp-helper apply-from-state
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

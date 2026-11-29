@@ -1,0 +1,8 @@
+// GPD 功耗控制：本地活动会话用户无需口令即可调用 helper。
+// 加固：把 polkit.Result.YES 改为 polkit.Result.AUTH_ADMIN_KEEP（见 README）。
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.gpd.tdp.apply" &&
+        subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=GPD 功耗控制
+Name[zh_CN]=GPD 功耗控制
+GenericName=TDP Control
+Comment=调整 Ryzen AI MAX+ 395 功耗上限与系统电源配置
+Exec=/usr/local/bin/gpd-tdp-control
+Icon=gpd-tdp-control
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=TDP;power;ryzenadj;功耗;性能;
+StartupNotify=true
+StartupWMClass=gpd-tdp-control

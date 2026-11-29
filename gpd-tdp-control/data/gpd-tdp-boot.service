@@ -1,0 +1,15 @@
+[Unit]
+Description=GPD 功耗控制：开机应用已保存的功耗上限
+ConditionPathExists=/var/lib/gpd-tdp/autostart
+ConditionPathExists=/var/lib/gpd-tdp/state
+After=power-profiles-daemon.service
+Wants=power-profiles-daemon.service
+
+[Service]
+Type=oneshot
+# Give amd_pmf / power-profiles-daemon time to settle so they do not overwrite our limits.
+ExecStartPre=/bin/sleep 5
+ExecStart=/usr/local/libexec/gpd-tdp-helper apply-from-state
+
+[Install]
+WantedBy=multi-user.target

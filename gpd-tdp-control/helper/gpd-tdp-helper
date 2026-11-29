@@ -1,0 +1,338 @@
+#!/usr/bin/python3
+"""GPD 功耗控制 privileged helper (runs as root via pkexec / systemd).
+
+Fixed-argument interface only:
+    apply <watts> [low-power|balanced|performance|auto]
+    apply-from-state
+    status
+    read
+    autostart on|off
+Anything else exits with code 2.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+VERSION = "1.0.0"
+MIN_W = 15
+MAX_W = 110
+PROFILES = ("low-power", "balanced", "performance")
+
+RYZENADJ_CANDIDATES = ("/usr/local/bin/ryzenadj", "/usr/bin/ryzenadj")
+STATE_DIR = "/var/lib/gpd-tdp"
+STATE_FILE = os.path.join(STATE_DIR, "state")
+AUTOSTART_FLAG = os.path.join(STATE_DIR, "autostart")
+CAPS_FILE = os.path.join(STATE_DIR, "caps.json")
+PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
+PLATFORM_PROFILE_CHOICES = "/sys/firmware/acpi/platform_profile_choices"
+UNITS = ("gpd-tdp-boot.service", "gpd-tdp-resume.service")
+SYSTEMCTL = "/usr/bin/systemctl"
+POWERPROFILESCTL = "/usr/bin/powerprofilesctl"
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+
+_WATTS_RE = re.compile(r"^[1-9][0-9]{1,2}$")
+_caps_cache = None
+
+
+class UsageError(Exception):
+    pass
+
+
+def err(msg):
+    print(msg, file=sys.stderr)
+
+
+def parse_watts(text):
+    if not isinstance(text, str) or not _WATTS_RE.match(text):
+        raise UsageError(f"无效功耗值：{text!r}（需要 {MIN_W}..{MAX_W} 的整数）")
+    w = int(text)
+    if not MIN_W <= w <= MAX_W:
+        raise UsageError(f"功耗超出范围：{w} W（允许 {MIN_W}..{MAX_W} W）")
+    return w
+
+
+def parse_profile(text):
+    if text == "auto" or text in PROFILES:
+        return text
+    raise UsageError(f"无效系统配置：{text!r}（允许 auto/low-power/balanced/performance）")
+
+
+def watts_to_mw(watts):
+    return int(watts) * 1000
+
+
+def profile_for_watts(watts):
+    if watts <= 35:
+        return "low-power"
+    if watts <= 55:
+        return "balanced"
+    return "performance"
+
+
+def find_ryzenadj():
+    for path in RYZENADJ_CANDIDATES:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def probe_caps(binary):
+    """Probe `ryzenadj -h` once per binary version; cached in memory and on disk."""
+    global _caps_cache
+    try:
+        st = os.stat(binary)
+        key = f"{binary}:{int(st.st_mtime)}:{st.st_size}"
+    except OSError:
+        return {"apu_slow_limit": False}
+    if _caps_cache and _caps_cache.get("key") == key:
+        return _caps_cache
+    try:
+        with open(CAPS_FILE) as f:
+            cached = json.load(f)
+        if cached.get("key") == key:
+            _caps_cache = cached
+            return cached
+    except (OSError, ValueError):
+        pass
+    try:
+        out = subprocess.run([binary, "-h"], capture_output=True, text=True, timeout=10)
+        text = out.stdout + out.stderr
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    caps = {"key": key, "apu_slow_limit": "--apu-slow-limit" in text}
+    _caps_cache = caps
+    if os.geteuid() == 0:
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(CAPS_FILE, "w") as f:
+                json.dump(caps, f)
+        except OSError:
+            pass
+    return caps
+
+
+def build_apply_cmd(binary, watts, apu_slow):
+    mw = watts_to_mw(watts)
+    cmd = [binary, f"--stapm-limit={mw}", f"--slow-limit={mw}", f"--fast-limit={mw}"]
+    if apu_slow:
+        cmd.append(f"--apu-slow-limit={mw}")
+    return cmd
+
+
+def read_state():
+    state = {}
+    try:
+        with open(STATE_FILE) as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                if sep:
+                    state[k] = v
+    except OSError:
+        return {}
+    out = {}
+    try:
+        out["watts"] = parse_watts(state.get("watts", ""))
+    except UsageError:
+        return {}
+    prof = state.get("profile", "")
+    out["profile"] = prof if prof == "auto" or prof in PROFILES else ""
+    return out
+
+
+def write_state(watts, profile=""):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"watts={int(watts)}\nprofile={profile or ''}\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE_FILE)
+
+
+def set_platform_profile(profile):
+    if os.path.exists(POWERPROFILESCTL):
+        r = subprocess.run([POWERPROFILESCTL, "set", profile],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            return None
+    try:
+        with open(PLATFORM_PROFILE_CHOICES) as f:
+            choices = f.read().split()
+    except OSError:
+        return "platform_profile 不可用"
+    if profile not in choices:
+        return f"platform_profile 不支持 {profile}"
+    try:
+        with open(PLATFORM_PROFILE, "w") as f:
+            f.write(profile)
+    except OSError as e:
+        return f"写入 platform_profile 失败：{e}"
+    return None
+
+
+def cmd_apply(watts, profile=None, save=True):
+    # Profile first: amd_pmf reloads its own SPL/PPT table on a profile switch,
+    # which would otherwise overwrite the ryzenadj limits we set below.
+    if profile:
+        target = profile_for_watts(watts) if profile == "auto" else profile
+        msg = set_platform_profile(target)
+        if msg:
+            err(msg)
+    binary = find_ryzenadj()
+    if not binary:
+        err("未找到 ryzenadj，请先运行 install.sh")
+        return EXIT_FAIL
+    caps = probe_caps(binary)
+    cmd = build_apply_cmd(binary, watts, caps.get("apu_slow_limit", False))
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as e:
+        err(f"运行 ryzenadj 失败：{e}")
+        return EXIT_FAIL
+    output = (r.stdout + r.stderr).strip()
+    # ryzenadj prints "Failed to set ..." per rejected limit and returns non-zero
+    if r.returncode != 0 or "Failed to set" in output:
+        err(output or f"ryzenadj 退出码 {r.returncode}")
+        return EXIT_FAIL
+    if save:
+        write_state(watts, profile or "")
+    print(f"已设置 {watts} W")
+    return EXIT_OK
+
+
+def cmd_apply_from_state():
+    state = read_state()
+    if not state:
+        print("没有已保存的设置")
+        return EXIT_OK
+    return cmd_apply(state["watts"], state.get("profile") or None, save=False)
+
+
+def read_platform_profile():
+    try:
+        with open(PLATFORM_PROFILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def cmd_status():
+    binary = find_ryzenadj()
+    caps = probe_caps(binary) if binary else {}
+    data = {
+        "version": VERSION,
+        "ryzenadj": bool(binary),
+        "ryzenadj_path": binary or "",
+        "apu_slow_limit": bool(caps.get("apu_slow_limit", False)),
+        "autostart": os.path.exists(AUTOSTART_FLAG),
+        "state": read_state(),
+        "platform_profile": read_platform_profile(),
+    }
+    print(json.dumps(data, ensure_ascii=False))
+    return EXIT_OK
+
+
+def parse_info_watts(text):
+    for key in ("PPT LIMIT SLOW", "STAPM LIMIT"):
+        m = re.search(r"\|\s*" + re.escape(key) + r"\s*\|\s*([0-9.]+)\s*\|", text)
+        if m:
+            try:
+                return int(round(float(m.group(1))))
+            except ValueError:
+                pass
+    return None
+
+
+def cmd_read():
+    binary = find_ryzenadj()
+    state = read_state()
+    data = {"watts": state.get("watts"), "source": "state", "info": "",
+            "ryzenadj": bool(binary), "pmtable": False}
+    if not binary:
+        data["info"] = "未找到 ryzenadj，请先运行 install.sh"
+    elif os.geteuid() != 0:
+        data["info"] = "读取 PM 表需要 root（请通过 pkexec 调用）"
+    else:
+        try:
+            r = subprocess.run([binary, "-i"], capture_output=True, text=True, timeout=20)
+            text = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
+        except (OSError, subprocess.SubprocessError) as e:
+            r, text = None, f"运行 ryzenadj -i 失败：{e}"
+        data["info"] = text
+        live = parse_info_watts(text) if r is not None and r.returncode == 0 else None
+        if live is not None:
+            data["watts"], data["source"], data["pmtable"] = live, "live", True
+    if data["watts"] is None:
+        data["source"] = "none"
+    print(json.dumps(data, ensure_ascii=False))
+    return EXIT_OK
+
+
+def cmd_autostart(on):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if on:
+        with open(AUTOSTART_FLAG, "w") as f:
+            f.write("1\n")
+        os.chmod(AUTOSTART_FLAG, 0o644)
+        action = "enable"
+    else:
+        try:
+            os.unlink(AUTOSTART_FLAG)
+        except FileNotFoundError:
+            pass
+        action = "disable"
+    if os.path.exists(SYSTEMCTL):
+        r = subprocess.run([SYSTEMCTL, action, *UNITS], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            err(r.stderr.strip() or f"systemctl {action} 失败")
+            return EXIT_FAIL
+    print("已开启开机自动应用" if on else "已关闭开机自动应用")
+    return EXIT_OK
+
+
+def dispatch(argv):
+    """Validate argv strictly and return (callable, args). Raises UsageError."""
+    if not argv:
+        raise UsageError("缺少命令")
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "apply" and len(rest) in (1, 2):
+        watts = parse_watts(rest[0])
+        profile = parse_profile(rest[1]) if len(rest) == 2 else None
+        return cmd_apply, (watts, profile)
+    if cmd == "apply-from-state" and not rest:
+        return cmd_apply_from_state, ()
+    if cmd == "status" and not rest:
+        return cmd_status, ()
+    if cmd == "read" and not rest:
+        return cmd_read, ()
+    if cmd == "autostart" and len(rest) == 1 and rest[0] in ("on", "off"):
+        return cmd_autostart, (rest[0] == "on",)
+    raise UsageError("用法：apply <15..110> [low-power|balanced|performance|auto] | "
+                     "apply-from-state | status | read | autostart on|off")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        func, args = dispatch(argv)
+    except UsageError as e:
+        err(str(e))
+        return EXIT_USAGE
+    needs_root = func in (cmd_apply, cmd_apply_from_state, cmd_autostart)
+    if needs_root and os.geteuid() != 0:
+        err("此操作需要 root 权限（请通过 pkexec 调用）")
+        return EXIT_FAIL
+    try:
+        return func(*args)
+    except OSError as e:
+        err(f"系统错误：{e}")
+        return EXIT_FAIL
+
+
+if __name__ == "__main__":
+    sys.exit(main())
