@@ -1,0 +1,54 @@
+name: Build & Release DEB
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pytest python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+
+      - name: Run syntax checks and tests
+        run: |
+          bash -n gpd-tdp-control/install.sh
+          bash -n scripts/build-deb.sh
+          python3 -m pytest gpd-tdp-control/tests -q
+
+      - name: Build .deb package
+        id: build
+        run: |
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          TAG="v0.1.${{ github.run_number }}"
+          VERSION="0.1.${{ github.run_number }}+${SHORT_SHA}"
+          chmod +x scripts/build-deb.sh
+          ./scripts/build-deb.sh "$VERSION" dist
+          DEB_FILE="dist/gpd-tdp-control_${VERSION}_all.deb"
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "deb_file=${DEB_FILE}" >> "$GITHUB_OUTPUT"
+          echo "sha_file=${DEB_FILE}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.build.outputs.tag }}" \
+            "${{ steps.build.outputs.deb_file }}" \
+            "${{ steps.build.outputs.sha_file }}" \
+            --title "gpd-tdp-control ${{ steps.build.outputs.tag }}" \
+            --generate-notes
