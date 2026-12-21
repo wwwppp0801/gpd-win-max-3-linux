@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""已安装环境下的 oled-saver 入口脚本。"""
+
+import os
+from pathlib import Path
+import sys
+
+SHARE_DIR = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "oled-saver"
+if str(SHARE_DIR) not in sys.path:
+    sys.path.insert(0, str(SHARE_DIR))
+
+from oled_saver.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

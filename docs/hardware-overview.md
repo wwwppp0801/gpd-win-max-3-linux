@@ -17,7 +17,9 @@
 
 ## 兼容状态速查
 
-- **CPU / GPU / ROCm / Vulkan**：内核 7.0 + `amdgpu` 开箱可用，`/dev/dri/renderD128` 与 `/dev/kfd` 正常暴露；如需跑大模型可参考 [`gpu-gtt-memory.md`](gpu-gtt-memory.md) 调大 GTT 上限。
+- **CPU / GPU / ROCm / Vulkan**：内核 7.0 + `amdgpu` 开箱可用，`/dev/dri/renderD128` 与 `/dev/kfd` 正常暴露；如需跑大模型可参考 [`gpu-gtt-memory.md`](gpu-gtt-memory.md) 调大 GTT 上限与 [`strix-halo-local-llm.md`](strix-halo-local-llm.md) 的实测笔记。驱动重置后设备节点权限丢失的修复见 [`amdgpu-device-perms.md`](amdgpu-device-perms.md)。
+- **Wi-Fi（Intel AX210）**：大流量下载时可能触发 `HW error` / `RT ucode: -110` 死锁，关闭省电/ASPM 并保留免重启恢复脚本，见 [`wifi-ax210.md`](wifi-ax210.md)。
+- **OLED 屏幕**：可配合同仓库的 [`oled-saver`](../oled-saver/) 屏保降低静态发光面积；掌机模式可用 [ubuntu-pad-companion](https://github.com/wwwppp0801/ubuntu-pad-companion) 把手柄映射为鼠标键盘。
 - **功耗控制（TDP）**：使用本仓库 [`gpd-tdp-control`](../gpd-tdp-control/) 通过 `ryzenadj` + `amd_pmf` 控制。
 - **指纹识别**：`libfprint 1.95.1` 尚未收录 `2541:fe00`，在 `realtek` 驱动 `id_table` 补充 PID 后完全可用，见 [`fingerprint-realtek-2541-fe00.md`](fingerprint-realtek-2541-fe00.md)。
 - **内置麦克风**：默认 UCM 配置会把模拟麦克风误标为不可用，且默认数字麦克风存在直流偏置无声问题；禁用 UCM 并开启 PipeWire WebRTC 降噪后正常，见 [`audio-microphone.md`](audio-microphone.md)。

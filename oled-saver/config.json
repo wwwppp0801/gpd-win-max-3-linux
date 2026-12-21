@@ -1,0 +1,20 @@
+{
+  "idle_seconds": 120,
+  "style": "bezier",
+  "curves": 7,
+  "bars": 7,
+  "fps": 0,
+  "idle_fps": 0,
+  "dim_after_seconds": 90.0,
+  "dim_brightness": 0.40,
+  "brightness": 0.85,
+  "speed": 2.2,
+  "fade_in_seconds": 1.2,
+  "fade_out_seconds": 0.35,
+  "motion_threshold": 12.0,
+  "text": "GENSPARK",
+  "text_size": 0.08,
+  "text_alpha": 0.70,
+  "suppress_notifications": true,
+  "seed": 0
+}

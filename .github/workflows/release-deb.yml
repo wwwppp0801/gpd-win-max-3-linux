@@ -19,13 +19,17 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-pytest python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+          sudo apt-get install -y -qq python3-pytest python3-gi python3-cairo gir1.2-gtk-4.0 gir1.2-adw-1
 
       - name: Run syntax checks and tests
         run: |
           bash -n gpd-tdp-control/install.sh
           bash -n scripts/build-deb.sh
+          bash -n scripts/fix-gpu-perms.sh
+          bash -n scripts/reset-wifi-ax210.sh
+          bash -n oled-saver/install.sh
           python3 -m pytest gpd-tdp-control/tests -q
+          python3 -m unittest discover -s oled-saver/tests -q
 
       - name: Build .deb package
         id: build
