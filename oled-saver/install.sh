@@ -61,6 +61,7 @@ echo "安装 oled-saver 到用户目录..."
 run_cmd mkdir -p "${BIN_DIR}" "${SHARE_DIR}" "${AUTOSTART_DIR}" "${CONFIG_DIR}"
 run_cmd rm -rf "${SHARE_DIR}/oled_saver"
 run_cmd cp -a "${SCRIPT_DIR}/oled_saver" "${SHARE_DIR}/oled_saver"
+run_cmd rm -rf "${SHARE_DIR}/oled_saver/__pycache__"
 run_cmd install -m 0755 "${SCRIPT_DIR}/bin/oled-saver" "${BIN_TARGET}"
 
 if [[ -f "${CONFIG_TARGET}" && "${RESET_CONFIG}" -eq 0 ]]; then
@@ -72,7 +73,7 @@ fi
 DESKTOP_CONTENT="[Desktop Entry]
 Type=Application
 Name=OLED Saver
-Comment=OLED 友好纯黑低占比彩条屏保
+Comment=OLED 友好纯黑低占比动画屏保
 Exec=${BIN_TARGET}
 Terminal=false
 NoDisplay=true

@@ -1,4 +1,4 @@
-"""GTK4 全屏纯黑窗口与守护进程应用。"""
+"""全屏展示窗口：Gtk.GLArea + 按需唤醒的渲染循环。每次展示运行在独立进程里。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import math
 import os
 import signal
 import sys
-from typing import Callable
 
 import gi
 
@@ -15,17 +14,12 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import APP_ID
-from .anim import FadeStateMachine, FramePacer, build_bars, build_curves
+from .anim import AnimationClock, FadeStateMachine, FramePacer
 from .config import Config
-from .gsk_renderer import TextLayoutCache, Textures, snapshot_scene
-from .idle import GnomeSessionHelper
+from .gl_renderer import GLError, SceneRenderer
+from .idle import GnomeSession, NotificationGuard
 
-
-_CSS = b"""
-window {
-    background-color: #000000;
-}
-"""
+_CSS = "window { background: #000; }"
 
 
 def _now() -> float:
@@ -33,335 +27,188 @@ def _now() -> float:
     return GLib.get_monotonic_time() / 1_000_000.0
 
 
-def _make_invisible_cursor() -> Gdk.Cursor | None:
-    """创建 1x1 透明光标（Wayland 下隐藏鼠标指针）。"""
-    try:
-        transparent_pixel = GLib.Bytes.new(bytes([0, 0, 0, 0]))
-        texture = Gdk.MemoryTexture.new(
-            1, 1, Gdk.MemoryFormat.R8G8B8A8, transparent_pixel, 4
-        )
-        return Gdk.Cursor.new_from_texture(texture, 0, 0, None)
-    except Exception:
-        return None
-
-
-class SaverCanvas(Gtk.Widget):
-    """基于 GTK4 GSK 场景图的 GPU 渲染画布（零整屏 CPU 光栅化与内存拷贝）。"""
-
-    def __init__(self, cfg: Config) -> None:
-        super().__init__()
-        self._cfg = cfg
-        self._bars = build_bars(cfg)
-        self._curves = build_curves(cfg)
-        self._text_cache = TextLayoutCache()
-        self._textures = Textures()
-        self._elapsed = 0.0
-        self._opacity = 0.0
-        self._dim_factor = 1.0
-        self.set_hexpand(True)
-        self.set_vexpand(True)
-
-    def set_frame_state(self, elapsed: float, opacity: float, dim_factor: float) -> None:
-        self._elapsed = elapsed
-        self._opacity = opacity
-        self._dim_factor = dim_factor
-        self.queue_draw()
-
-    def do_snapshot(self, snapshot: Gtk.Snapshot) -> None:
-        width = self.get_width()
-        height = self.get_height()
-        if width <= 0 or height <= 0:
-            return
-        snapshot_scene(
-            snapshot,
-            width,
-            height,
-            self._elapsed,
-            self._cfg,
-            opacity=self._opacity,
-            dim_factor=self._dim_factor,
-            text_cache=self._text_cache,
-            textures=self._textures,
-            bars=self._bars,
-            curves=self._curves,
-        )
-
-
 class SaverWindow(Gtk.ApplicationWindow):
     """无边框纯黑全屏动画窗口。"""
 
-    def __init__(
-        self,
-        app: Gtk.Application,
-        cfg: Config,
-        on_finished: Callable[[], None],
-    ) -> None:
-        super().__init__(application=app, title="oled-saver")
+    def __init__(self, app: "SaverApp", cfg: Config) -> None:
+        super().__init__(application=app, title="oled-saver", decorated=False)
+        self._app = app
         self._cfg = cfg
-        self._on_finished = on_finished
-        self._finished_called = False
         self._start_time = _now()
-        self._state = FadeStateMachine(
-            fade_in_seconds=cfg.fade_in_seconds,
-            fade_out_seconds=cfg.fade_out_seconds,
-        )
+        self._clock = AnimationClock(self._start_time)
+        self._state = FadeStateMachine(cfg.fade_in_seconds, cfg.fade_out_seconds)
         self._state.start(self._start_time)
         self._pacer = FramePacer(
-            fps=cfg.fps,
-            idle_fps=cfg.idle_fps,
-            dim_after_seconds=cfg.dim_after_seconds,
-            dim_brightness=cfg.dim_brightness,
+            cfg.fps, cfg.idle_fps, cfg.dim_after_seconds, cfg.dim_brightness
         )
+        self._renderer: SceneRenderer | None = None
+        self._monitor: Gdk.Monitor | None = None
+        self._wake_id = 0
+        self._next_wake = 0.0
         self._pointer_origin: tuple[float, float] | None = None
-        self._tick_callback_id: int | None = None
-        self._last_draw_wall = 0.0
 
-        self.set_decorated(False)
-        self.set_resizable(True)
-        self.set_focusable(True)
-
-        cursor = _make_invisible_cursor()
-        if cursor is not None:
-            self.set_cursor(cursor)
-
-        self._canvas = SaverCanvas(cfg)
-        self.set_child(self._canvas)
-
+        self.set_cursor(Gdk.Cursor.new_from_name("none", None))
+        self._area = Gtk.GLArea(
+            auto_render=False, has_depth_buffer=False, has_stencil_buffer=False,
+            allowed_apis=Gdk.GLAPI.GLES,
+        )
+        self._area.set_required_version(3, 0)
+        self._area.connect("realize", self._on_realize)
+        self._area.connect("unrealize", self._on_unrealize)
+        self._area.connect("render", self._on_render)
+        # 不要套 Gtk.GraphicsOffload：GTK 4.22 的 subsurface 路径每帧泄漏约 400 字节
+        self.set_child(self._area)
         self._install_input_controllers()
-        self.connect("close-request", self._on_close_request)
-
-        self._tick_callback_id = self._canvas.add_tick_callback(self._on_frame_tick)
 
         self.fullscreen()
         self.present()
 
     def _install_input_controllers(self) -> None:
-        key_ctrl = Gtk.EventControllerKey()
-        key_ctrl.connect("key-pressed", lambda *_args: self.request_dismiss() or True)
-        self.add_controller(key_ctrl)
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self._on_input)
+        click = Gtk.GestureClick(button=0)  # 任意鼠标键或触摸
+        click.connect("pressed", self._on_input)
+        scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
+        scroll.connect("scroll", self._on_input)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._on_motion)
+        for controller in (key, click, scroll, motion):
+            self.add_controller(controller)
 
-        click_ctrl = Gtk.GestureClick()
-        click_ctrl.set_button(0)  # 任意鼠标键或触摸点击
-        click_ctrl.connect("pressed", lambda *_args: self.request_dismiss())
-        self.add_controller(click_ctrl)
-
-        scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
-        scroll_ctrl.connect("scroll", lambda *_args: self.request_dismiss() or True)
-        self.add_controller(scroll_ctrl)
-
-        motion_ctrl = Gtk.EventControllerMotion()
-        motion_ctrl.connect("motion", self._on_motion)
-        self.add_controller(motion_ctrl)
+    def _on_input(self, *_args: object) -> bool:
+        self.request_dismiss()
+        return True
 
     def _on_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
         if self._pointer_origin is None:
             self._pointer_origin = (x, y)
-            return
-        dx = x - self._pointer_origin[0]
-        dy = y - self._pointer_origin[1]
-        if math.hypot(dx, dy) >= self._cfg.motion_threshold:
+        elif math.dist(self._pointer_origin, (x, y)) >= self._cfg.motion_threshold:
             self.request_dismiss()
 
     def request_dismiss(self) -> None:
-        if self._state.request_dismiss(_now()):
-            self._pacer.reset()
+        self._state.request_dismiss(_now())
 
-    def _on_frame_tick(self, _widget: Gtk.Widget, frame_clock: Gdk.FrameClock) -> bool:
-        wall = _now()
-        # 兜底：即使 compositor 帧时钟异常空转，也不超过 300fps 空烧 CPU
-        if wall - self._last_draw_wall < 1.0 / 300.0:
-            return GLib.SOURCE_CONTINUE
-        self._last_draw_wall = wall
-
-        now = frame_clock.get_frame_time() / 1_000_000.0
-        done = self._state.tick(now)
-        if done:
-            self._canvas.set_frame_state(now - self._start_time, 0.0, 1.0)
-            self._tick_callback_id = None
-            self._finish()
-            return GLib.SOURCE_REMOVE
-
-        refresh_fps = frame_clock.get_fps() or 60.0
-        should_draw, _target_fps, dim_factor = self._pacer.should_render(
-            self._state.phase, now, refresh_fps
-        )
-        if should_draw:
-            self._canvas.set_frame_state(
-                now - self._start_time, self._state.opacity, dim_factor
-            )
-        return GLib.SOURCE_CONTINUE
-
-    def _on_close_request(self, _win: Gtk.Window) -> bool:
-        self._cleanup_tick()
-        self._notify_finished()
-        return False
-
-    def _cleanup_tick(self) -> None:
-        if self._tick_callback_id is not None:
-            self._canvas.remove_tick_callback(self._tick_callback_id)
-            self._tick_callback_id = None
-
-    def _notify_finished(self) -> None:
-        if not self._finished_called:
-            self._finished_called = True
-            self._on_finished()
-
-    def _finish(self) -> None:
-        self._cleanup_tick()
-        self._notify_finished()
-        self.close()
-
-
-class OledSaverApp(Gtk.Application):
-    """单实例 GTK4 应用：支持 daemon / preview / smoke 三种模式。"""
-
-    def __init__(self, cfg: Config, mode: str = "daemon") -> None:
-        flags = Gio.ApplicationFlags.DEFAULT_FLAGS
-        if mode in ("preview", "smoke"):
-            # 预览与冒烟允许在守护进程已运行时独立启动
-            flags = Gio.ApplicationFlags.NON_UNIQUE
-        super().__init__(application_id=APP_ID, flags=flags)
-        self._cfg = cfg
-        self._mode = mode
-        self._window: SaverWindow | None = None
-        self._session = GnomeSessionHelper(APP_ID)
-        self._css_loaded = False
-        self._held = False
-        self._notif_settings: Gio.Settings | None = None
-        self._saved_banners: bool | None = None
-        self._idle_timer_id: int | None = None
-
-    def do_startup(self) -> None:
-        Gtk.Application.do_startup(self)
-        self._load_css()
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_signal)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_signal)
-
-    def _load_css(self) -> None:
-        if self._css_loaded:
-            return
-        display = Gdk.Display.get_default()
-        if display is None:
-            return
-        provider = Gtk.CssProvider()
-        provider.load_from_data(_CSS)
-        Gtk.StyleContext.add_provider_for_display(
-            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
-        self._css_loaded = True
-
-    def do_activate(self) -> None:
-        if self._mode == "preview":
-            # 预览也持有 idle inhibit，避免守护进程在预览 120 秒后另开一个全屏窗口
-            self._show_window(use_inhibit=True)
-            return
-
-        if self._mode == "smoke":
-            self._show_window(use_inhibit=False)
-            GLib.timeout_add(1500, self._smoke_timeout)
-            return
-
-        # daemon 模式：保持常驻并轮询 Mutter 的空闲时间
-        if not self._held:
-            self.hold()
-            self._held = True
-        self._start_idle_poll()
-
-    def _smoke_timeout(self) -> bool:
-        if self._window is not None:
-            self._window.request_dismiss()
-        else:
-            self.quit()
-        return False
-
-    def _start_idle_poll(self) -> None:
-        if self._idle_timer_id is None:
-            self._idle_timer_id = GLib.timeout_add_seconds(1, self._check_idle)
-
-    def _check_idle(self) -> bool:
-        if self._window is not None:
-            return True
+    def _on_realize(self, area: Gtk.GLArea) -> None:
+        area.make_current()
+        error = area.get_error()
         try:
-            idle = self._session.get_idletime()
-        except GLib.Error as exc:
-            print(f"oled-saver: 读取空闲时间失败: {exc}", file=sys.stderr)
+            if error is not None:
+                raise GLError(error.message)
+            self._renderer = SceneRenderer(self._cfg)
+        except GLError as exc:
+            self._app.fail(f"无法初始化 OpenGL ES 3 渲染: {exc}")
+            return
+        surface = self.get_surface()
+        self._monitor = self.get_display().get_monitor_at_surface(surface)
+        surface.connect("enter-monitor", self._on_enter_monitor)
+
+    def _on_enter_monitor(self, _surface: Gdk.Surface, monitor: Gdk.Monitor) -> None:
+        self._monitor = monitor
+
+    def _on_unrealize(self, area: Gtk.GLArea) -> None:
+        if self._wake_id:
+            GLib.source_remove(self._wake_id)
+            self._wake_id = 0
+        if self._renderer is not None:
+            area.make_current()
+            self._renderer.close()
+            self._renderer = None
+
+    def _on_render(self, area: Gtk.GLArea, _context: Gdk.GLContext) -> bool:
+        if self._renderer is None:
             return True
-        if idle < self._cfg.idle_seconds:
-            return True
-        if self._session.is_idle_inhibited():
-            # 其它程序（如视频播放器）已抑制空闲，跳过本轮
-            return True
-        self._show_window(use_inhibit=True)
+        now = area.get_frame_clock().get_frame_time() / 1_000_000.0
+        if self._state.tick(now):
+            # 不能在 render 回调里销毁窗口
+            GLib.idle_add(self._app.quit)
+        fps, dim = self._pacer.evaluate(self._state.phase, now)
+        refresh = (self._monitor.get_refresh_rate() / 1000.0 if self._monitor else 0.0) or 60.0
+        divisor = self._pacer.divisor(fps, refresh)
+        t = self._clock.advance(now, divisor / refresh) - self._start_time
+
+        scale = self.get_surface().get_scale()
+        self._renderer.render(
+            round(area.get_width() * scale), round(area.get_height() * scale),
+            t, self._state.opacity, dim,
+        )
+        if not self._wake_id:
+            self._schedule_wake(divisor, 1.0 / refresh)
         return True
 
-    def _show_window(self, use_inhibit: bool) -> None:
+    def _schedule_wake(self, divisor: int, period: float) -> None:
+        now = _now()
+        _interval, presented = self._area.get_frame_clock().get_refresh_info(int(now * 1e6))
+        vblank = presented / 1_000_000.0 if presented else self._start_time
+        self._next_wake = self._pacer.next_wake(self._next_wake, vblank, divisor, period)
+        if not now < self._next_wake <= now + (divisor + 1) * period:
+            self._next_wake = self._pacer.next_wake(now, vblank, divisor, period)
+        delay = max(0, math.ceil((self._next_wake - now) * 1000.0))
+        self._wake_id = GLib.timeout_add(delay, self._wake, priority=GLib.PRIORITY_HIGH)
+
+    def _wake(self) -> bool:
+        self._wake_id = 0
+        self._area.queue_render()
+        return GLib.SOURCE_REMOVE
+
+
+class SaverApp(Gtk.Application):
+    """展示一次屏保，任意输入后退出进程。"""
+
+    def __init__(self, cfg: Config, duration: float | None = None) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self._cfg = cfg
+        self._duration = duration
+        self._window: SaverWindow | None = None
+        self._session = GnomeSession(APP_ID)
+        self._notifications = NotificationGuard()
+        self.exit_code = 0
+
+    def do_activate(self) -> None:
         if self._window is not None:
             return
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_signal)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
         if self._cfg.suppress_notifications:
-            self._suppress_notifications()
-        if use_inhibit:
-            self._session.inhibit_idle("oled-saver")
-        self._window = SaverWindow(self, self._cfg, on_finished=self._on_window_finished)
+            self._notifications.engage()
+        # 展示期间抑制系统熄屏/锁屏，同时避免守护进程在预览上再叠一个窗口
+        self._session.inhibit_idle()
+        self._window = SaverWindow(self, self._cfg)
+        if self._duration is not None:
+            GLib.timeout_add(int(self._duration * 1000), self._on_timeout)
 
-    def _suppress_notifications(self) -> None:
-        """屏保展示期间临时打开勿扰模式，退出时恢复原值。"""
-        if self._notif_settings is not None:
-            return
-        try:
-            settings = Gio.Settings.new("org.gnome.desktop.notifications")
-            self._saved_banners = settings.get_boolean("show-banners")
-            if self._saved_banners:
-                settings.set_boolean("show-banners", False)
-            self._notif_settings = settings
-        except Exception as exc:  # noqa: BLE001
-            print(f"oled-saver: 设置勿扰模式失败: {exc}", file=sys.stderr)
-
-    def _restore_notifications(self) -> None:
-        if self._notif_settings is None:
-            return
-        try:
-            if self._saved_banners is not None:
-                self._notif_settings.set_boolean("show-banners", self._saved_banners)
-        except Exception as exc:  # noqa: BLE001
-            print(f"oled-saver: 恢复通知设置失败: {exc}", file=sys.stderr)
-        finally:
-            self._notif_settings = None
-            self._saved_banners = None
-
-    def _on_window_finished(self) -> None:
-        self._window = None
-        self._restore_notifications()
-        if self._mode == "daemon":
-            self._session.uninhibit_idle()
-        else:
-            self.quit()
+    def _on_timeout(self) -> bool:
+        self._window.request_dismiss()
+        return GLib.SOURCE_REMOVE
 
     def _on_signal(self) -> bool:
         self.quit()
-        return False
+        return GLib.SOURCE_REMOVE
+
+    def fail(self, message: str) -> None:
+        print(f"oled-saver: {message}", file=sys.stderr)
+        self.exit_code = 1
+        GLib.idle_add(self.quit)
 
     def do_shutdown(self) -> None:
-        if self._idle_timer_id is not None:
-            GLib.source_remove(self._idle_timer_id)
-            self._idle_timer_id = None
-        self._restore_notifications()
-        self._session.close()
-        if self._held:
-            self.release()
-            self._held = False
+        self._notifications.release()
+        self._session.uninhibit_idle()
         Gtk.Application.do_shutdown(self)
 
 
-def run_gui(cfg: Config, mode: str) -> int:
-    """启动 GTK4 应用；无可用显示环境时优雅报错返回非零。"""
-    # GTK 4.22 默认的 Vulkan 后端在 165Hz 全屏+直接扫描下会卡死主循环（swapchain 失配），
-    # 强制使用成熟的 GL/ngl 渲染后端；用户仍可用 GSK_RENDERER 显式覆盖。
+def run_window(cfg: Config, duration: float | None = None) -> int:
+    """全屏展示一次；无可用显示环境或 OpenGL 时报错并返回非零。"""
+    # GTK 4.22 的 Vulkan 后端在本机 165Hz 全屏直接扫描下会卡死主循环；用户仍可显式覆盖
     os.environ.setdefault("GSK_RENDERER", "gl")
     if not Gtk.init_check() or Gdk.Display.get_default() is None:
         print(
-            "oled-saver: 无法初始化 GTK 显示后端（请确认 WAYLAND_DISPLAY / DISPLAY / GDK_BACKEND 已设置）。",
+            "oled-saver: 无法初始化 GTK 显示后端（请确认 WAYLAND_DISPLAY 已设置）。",
             file=sys.stderr,
         )
         return 1
-    app = OledSaverApp(cfg, mode=mode)
-    return app.run([])
+    app = SaverApp(cfg, duration)
+    return app.run([]) or app.exit_code

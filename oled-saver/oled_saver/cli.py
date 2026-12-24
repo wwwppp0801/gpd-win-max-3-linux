@@ -10,14 +10,13 @@ import sys
 from typing import Sequence
 
 from . import __version__
-from .anim import render_frame_png
 from .config import Config, load_config
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="oled-saver",
-        description="面向 OLED 屏幕的纯黑低占比彩条屏保（GNOME Wayland）",
+        description="面向 OLED 屏幕的纯黑低占比动画屏保（GNOME Wayland）",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
@@ -38,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="固定随机种子（默认每次启动随机生成曲线形态）",
+        help="固定随机种子（默认每次展示随机生成形态）",
     )
 
     mode_group = parser.add_mutually_exclusive_group()
@@ -50,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--smoke",
         action="store_true",
-        help="冒烟模式：展示约 1.5 秒后自动淡出退出（适合 broadway 测试）",
+        help="冒烟模式：展示约 1.5 秒后自动淡出退出",
     )
     mode_group.add_argument(
         "--dump-frame",
@@ -91,31 +90,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = replace(cfg, idle_seconds=max(1.0, float(args.idle)))
     if args.seed is not None:
         cfg = replace(cfg, seed=max(0, int(args.seed)))
-    elif args.dump_frame is None and cfg.seed == 0:
-        # 每次启动随机生成一组曲线形态；--dump-frame 保持可复现
-        cfg = replace(cfg, seed=random.randrange(1, 2**31))
 
     if args.dump_frame is not None:
-        out = render_frame_png(
-            args.dump_frame,
-            width=max(64, args.width),
-            height=max(64, args.height),
-            t=args.time,
-            cfg=cfg,
-            opacity=1.0,
-        )
+        from .gl_renderer import GLError, render_frame_png
+
+        try:
+            out = render_frame_png(
+                args.dump_frame,
+                width=max(64, args.width),
+                height=max(64, args.height),
+                t=args.time,
+                cfg=cfg,
+            )
+        except GLError as exc:
+            print(f"oled-saver: {exc}", file=sys.stderr)
+            return 1
         print(out)
         return 0
 
-    mode = "daemon"
-    if args.preview:
-        mode = "preview"
-    elif args.smoke:
-        mode = "smoke"
+    if args.preview or args.smoke:
+        if cfg.seed == 0:
+            cfg = replace(cfg, seed=random.randrange(1, 2**31))
+        from .app import run_window
 
-    from .app import run_gui
+        return run_window(cfg, duration=1.5 if args.smoke else None)
 
-    return run_gui(cfg, mode=mode)
+    display_args: list[str] = []
+    if args.config is not None:
+        display_args += ["--config", str(args.config.resolve())]
+    if args.seed is not None:
+        display_args += ["--seed", str(cfg.seed)]
+    from .daemon import run_daemon
+
+    return run_daemon(cfg, display_args)
 
 
 if __name__ == "__main__":

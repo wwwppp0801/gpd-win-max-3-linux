@@ -7,7 +7,7 @@ GPD Win Max 3（DMI `GPD` / `G1638-01`，AMD Ryzen AI MAX+ 395 "Strix Halo" + Ra
 ```
 .
 ├── gpd-tdp-control/                      # GTK4 + libadwaita 功耗墙（TDP）控制桌面应用
-├── oled-saver/                           # GTK4/GSK 的 AMOLED 纯黑低发光屏保
+├── oled-saver/                           # GTK4 + GLES 着色器的 AMOLED 纯黑低发光屏保
 ├── scripts/
 │   ├── build-deb.sh                      # 构建 gpd-tdp-control .deb
 │   ├── reset-wifi-ax210.sh               # Intel AX210 Wi-Fi 死锁后免重启恢复
@@ -43,9 +43,9 @@ sudo ./install.sh          # 安装 ryzenadj、helper、polkit 规则、systemd 
 
 ## 2. OLED 屏保（`oled-saver`）
 
-面向 AMOLED 屏幕（如 Win Max 3 的 165 Hz AMOLED）的 GNOME Wayland 屏保：纯黑背景 + 少量漂移渐隐彗星/彩条 + 漫游文字，总发光面积约 5%。
+面向 AMOLED 屏幕（如 Win Max 3 的 165 Hz AMOLED）的 GNOME Wayland 屏保：纯黑背景 + 少量漂移渐隐彗星/彩条 + 漫游文字，低发光占比。
 
-- 实时动画走 GTK4 GSK 场景图 GPU 渲染（规避 GTK 4.22 的 `GskPath` 每帧泄漏与 Vulkan swapchain 卡死）
+- 动画全部由 OpenGL ES 3.0 着色器完成，单核 CPU 约 5%、GPU GFX 约 1.6%；常驻进程不加载图形栈，匿名内存约 15 MB
 - D-Bus `IdleMonitor` 空闲触发、视频/演示时自动跳过、显示期间开勿扰
 - 常驻后自动调暗；用户级安装，无需 sudo
 

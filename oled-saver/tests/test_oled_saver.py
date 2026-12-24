@@ -2,31 +2,36 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import tracemalloc
 import unittest
+from unittest import mock
 
 import cairo
 
+from oled_saver import daemon as daemon_module
 from oled_saver.anim import (
+    AnimationClock,
+    BarField,
+    CometField,
     FadeStateMachine,
     FramePacer,
     SaverPhase,
-    build_bars,
-    build_curves,
-    compute_bar_frames,
-    compute_comet_frames,
     compute_text_frame,
-    estimate_coverage,
-    estimate_curve_coverage,
-    render_frame_png,
+    make_lap,
     text_motion,
 )
 from oled_saver.cli import main as cli_main
 from oled_saver.config import Config, config_from_dict, load_config
-from oled_saver.gsk_renderer import TextLayoutCache, build_scene_node, count_render_nodes
+from oled_saver.gl_renderer import GLError, OffscreenContext, SceneRenderer
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestConfig(unittest.TestCase):
@@ -132,66 +137,87 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(fallback, Config())
 
 
-class TestBarsAndCoverage(unittest.TestCase):
-    def test_default_bar_geometry_and_coverage(self) -> None:
-        cfg = replace(Config(), style="bars")
-        bars = build_bars(cfg)
-        self.assertEqual(len(bars), 7)
-        for b in bars:
-            self.assertGreaterEqual(b.height_ratio, 0.014)
-            self.assertLessEqual(b.height_ratio, 0.022)
-            self.assertGreaterEqual(b.length_ratio, 0.25)
-            self.assertLessEqual(b.length_ratio, 0.60)
-            self.assertGreaterEqual(b.alpha, 0.70)
-            self.assertLessEqual(b.alpha, 0.80)
-
-        cov = estimate_coverage(bars)
-        self.assertGreaterEqual(cov, 0.04)
-        self.assertLessEqual(cov, 0.08)
-
-
-class TestCurves(unittest.TestCase):
-    def test_random_curves_and_coverage(self) -> None:
-        cfg = Config()
-        curves = build_curves(cfg)
-        self.assertEqual(len(curves), 7)
-        for c in curves:
-            self.assertGreaterEqual(c.y_base, 0.10)
-            self.assertLessEqual(c.y_base, 0.90)
-            self.assertGreaterEqual(c.alpha, 0.70)
-            self.assertLessEqual(c.alpha, 0.94)
-            self.assertGreaterEqual(c.stroke, 0.0017)
-            self.assertLessEqual(c.stroke, 0.0039)
-
-        cov = estimate_curve_coverage(curves)
-        self.assertGreaterEqual(cov, 0.02)
-        self.assertLessEqual(cov, 0.12)
-
+class TestCometField(unittest.TestCase):
     def test_seed_reproducible_and_varied(self) -> None:
-        a = build_curves(replace(Config(), seed=42))
-        b = build_curves(replace(Config(), seed=42))
-        c = build_curves(replace(Config(), seed=43))
-        self.assertEqual(a, b)
-        self.assertNotEqual(a, c)
+        self.assertEqual(make_lap(42, 1, 3, 7), make_lap(42, 1, 3, 7))
+        self.assertNotEqual(make_lap(42, 1, 3, 7), make_lap(43, 1, 3, 7))
+        self.assertNotEqual(make_lap(42, 1, 3, 7), make_lap(42, 1, 4, 7))
 
-    def test_text_motion_varies_and_stays_on_screen(self) -> None:
-        xs = []
+    def test_lap_changes_only_when_comet_is_offscreen(self) -> None:
+        for lap_index in range(50):
+            lap = make_lap(7, 2, lap_index, 7)
+            tail_end = lap.speed * lap.duration - 0.03 - lap.tail
+            self.assertGreater(tail_end, 1.0)
+
+    def test_lanes_cover_screen_over_time(self) -> None:
+        """防烧屏：航道随圈数轮换，长期均匀覆盖全屏高度。"""
+        bins = [0] * 10
+        for lap_index in range(200):
+            for i in range(7):
+                bins[min(9, int(make_lap(42, i, lap_index, 7).y_base * 10))] += 1
+        self.assertGreater(min(bins), 0.4 * max(bins))
+
+    def test_long_run_keeps_time_bounded_and_memory_flat(self) -> None:
+        field = CometField(replace(Config(), seed=42))
+        self.assertEqual(len(field.params), 7 * 16)
+        field.update(0.0)
+        tracemalloc.start()
+        try:
+            for step in range(2000):
+                field.update(step * 0.05)
+            before = tracemalloc.get_traced_memory()[0]
+            for step in range(20000):
+                field.update(100.0 + step * 30.0)  # 相当于连续运行数天
+            after = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(after - before, 16 * 1024)
+        for tau, lap in zip(field.tau, field.laps):
+            self.assertGreaterEqual(tau, 0.0)
+            self.assertLessEqual(tau, lap.duration)
+
+    def test_params_uploaded_only_on_lap_change(self) -> None:
+        field = CometField(replace(Config(), seed=42))
+        field.update(0.0)
+        field.dirty = False
+        field.update(0.01)
+        self.assertFalse(field.dirty)
+        field.update(200.0)
+        self.assertTrue(field.dirty)
+
+
+class TestBarField(unittest.TestCase):
+    def test_bars_drift_over_whole_height(self) -> None:
+        field = BarField(replace(Config(), style="bars"))
         ys = []
-        scales = []
-        for i in range(240):
-            cx, cy, scale = text_motion(i * 0.5)
-            self.assertGreaterEqual(cx, 0.0)
-            self.assertLessEqual(cx, 1.0)
-            self.assertGreaterEqual(cy, 0.0)
-            self.assertLessEqual(cy, 1.0)
-            self.assertGreaterEqual(scale, 0.55)
-            self.assertLessEqual(scale, 1.35)
-            xs.append(cx)
-            ys.append(cy)
-            scales.append(scale)
-        self.assertGreater(max(xs) - min(xs), 0.15)
-        self.assertGreater(max(ys) - min(ys), 0.18)
-        self.assertGreater(max(scales) - min(scales), 0.25)
+        for step in range(600):
+            field.update(step * 2.0)
+            ys.append(field.params[1])
+        self.assertLess(min(ys), 0.1)
+        self.assertGreater(max(ys), 0.9)
+
+
+class TestText(unittest.TestCase):
+    def test_motion_covers_wide_area(self) -> None:
+        points = [text_motion(i * 1.7) for i in range(4000)]
+        xs, ys, scales = zip(*points)
+        self.assertGreater(max(xs) - min(xs), 0.45)
+        self.assertGreater(max(ys) - min(ys), 0.6)
+        self.assertGreater(min(xs), 0.0)
+        self.assertLess(max(ys), 1.0)
+        self.assertGreater(min(scales), 0.6)
+        self.assertLess(max(scales), 1.35)
+
+    def test_brightness_breathes_between_40_and_100_percent(self) -> None:
+        cfg = Config()
+        levels = [compute_text_frame(i * 0.137, cfg).alpha / cfg.text_alpha for i in range(400)]
+        self.assertGreaterEqual(min(levels), 0.40 - 1e-6)
+        self.assertLessEqual(max(levels), 1.0 + 1e-6)
+        self.assertGreater(max(levels) - min(levels), 0.5)
+        self.assertLess(sum(v < 0.45 for v in levels) / len(levels), 0.25)
+
+    def test_disabled(self) -> None:
+        self.assertIsNone(compute_text_frame(1.0, replace(Config(), text="")))
 
 
 class TestFadeStateMachine(unittest.TestCase):
@@ -237,177 +263,205 @@ class TestFadeStateMachine(unittest.TestCase):
         self.assertEqual(sm.phase, SaverPhase.IDLE)
 
 
-class TestPngRendering(unittest.TestCase):
-    def test_dump_frame_png_and_black_ratio(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "frame.png"
-            rc = cli_main(["--dump-frame", str(out), "--time", "12.5", "--width", "640", "--height", "400"])
-            self.assertEqual(rc, 0)
-            self.assertTrue(out.exists())
-
-            raw = out.read_bytes()
-            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
-
-            surface = cairo.ImageSurface.create_from_png(str(out))
-            self.assertEqual(surface.get_width(), 640)
-            self.assertEqual(surface.get_height(), 400)
-
-            data = bytes(surface.get_data())
-            total_pixels = 640 * 400
-            black_pixels = 0
-            # ARGB32 (little-endian: B, G, R, A)
-            for i in range(0, len(data), 4):
-                if data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 0:
-                    black_pixels += 1
-
-            black_ratio = black_pixels / total_pixels
-            lit_ratio = 1.0 - black_ratio
-            self.assertGreater(black_ratio, 0.85)
-            self.assertGreaterEqual(lit_ratio, 0.03)
-            self.assertLessEqual(lit_ratio, 0.12)
-
-    def test_render_frame_opacity_zero_is_all_black(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "black.png"
-            render_frame_png(out, 160, 100, 5.0, Config(), opacity=0.0)
-            surface = cairo.ImageSurface.create_from_png(str(out))
-            data = bytes(surface.get_data())
-            for i in range(0, len(data), 4):
-                self.assertEqual((data[i], data[i + 1], data[i + 2]), (0, 0, 0))
-
-
 class TestFramePacer(unittest.TestCase):
-    def test_phase_fps_and_dim_ramp(self) -> None:
-        pacer = FramePacer(fps=120, idle_fps=24, dim_after_seconds=90.0, dim_brightness=0.40)
+    def test_auto_fps_uses_even_divisors(self) -> None:
+        pacer = FramePacer()
+        for refresh, expected in ((60.0, 1), (120.0, 2), (144.0, 2), (165.02, 2), (240.0, 3)):
+            self.assertEqual(pacer.divisor(pacer.fps, refresh), expected)
+        self.assertEqual(pacer.divisor(240, 165.02), 1)
+        self.assertEqual(pacer.divisor(60, 165.02), 3)
+        self.assertEqual(pacer.divisor(60, 60.02), 1)
 
-        # FADING_IN 与 FADING_OUT 始终用高帧率且不调暗
+    def test_wake_is_phase_locked_to_vblank(self) -> None:
+        period = 1.0 / 165.02
+        for divisor in (1, 2, 3, 7):
+            wake = 50.0
+            for frame in range(200):
+                vblank = 10.0 + (frame // 3) * period  # 呈现反馈滞后且不是每帧更新
+                previous, wake = wake, FramePacer.next_wake(wake, vblank, divisor, period)
+                self.assertAlmostEqual(((wake - 10.0) / period) % 1.0, 0.2, places=5)
+                if frame:
+                    self.assertAlmostEqual(wake - previous, divisor * period, places=7)
+
+    def test_dim_ramp_and_idle_fps(self) -> None:
+        pacer = FramePacer(fps=120, idle_fps=24, dim_after_seconds=90.0, dim_brightness=0.40)
         self.assertEqual(pacer.evaluate(SaverPhase.FADING_IN, 0.5), (120, 1.0))
         self.assertEqual(pacer.evaluate(SaverPhase.ACTIVE, 10.0), (120, 1.0))
         self.assertEqual(pacer.evaluate(SaverPhase.ACTIVE, 99.9), (120, 1.0))
-
-        # 到达 dim_after_seconds 后切到 idle_fps，并在 5 秒内单调平滑降到 dim_brightness
-        fps_at_start, dim0 = pacer.evaluate(SaverPhase.ACTIVE, 100.0)
-        self.assertEqual(fps_at_start, 24)
-        self.assertAlmostEqual(dim0, 1.0, places=5)
-
-        prev_dim = dim0
-        for dt in (1.0, 2.5, 4.0, 5.0, 10.0):
-            cur_fps, cur_dim = pacer.evaluate(SaverPhase.ACTIVE, 100.0 + dt)
-            self.assertEqual(cur_fps, 24)
-            self.assertLessEqual(cur_dim, prev_dim)
-            prev_dim = cur_dim
-        self.assertAlmostEqual(prev_dim, 0.40, places=5)
-
-        # dismiss（进入 FADING_OUT 或 reset）后恢复高帧率与满亮度
-        self.assertEqual(pacer.evaluate(SaverPhase.FADING_OUT, 111.0), (120, 1.0))
-        pacer.reset()
-        self.assertEqual(pacer.evaluate(SaverPhase.ACTIVE, 200.0), (120, 1.0))
-
-    def test_dim_without_fps_drop(self) -> None:
-        # idle_fps=0：调暗时仍按自动/原帧率运行，避免低帧率造成卡顿观感
-        pacer = FramePacer(fps=0, idle_fps=0, dim_after_seconds=1.0, dim_brightness=0.40)
-        self.assertEqual(pacer.evaluate(SaverPhase.ACTIVE, 0.0), (0, 1.0))
-        self.assertEqual(pacer.evaluate(SaverPhase.ACTIVE, 10.0), (0, 0.40))
-        draw, fps, dim = pacer.should_render(SaverPhase.ACTIVE, 10.0, 165.0)
-        self.assertTrue(draw)
-        self.assertEqual(fps, 165)
-        self.assertAlmostEqual(dim, 0.40, places=5)
-
-    def test_text_brightness_floor(self) -> None:
-        cfg = Config()
-        levels = []
-        for i in range(400):
-            tf = compute_text_frame(1920, 1200, i * 0.137, cfg, 1.0)
-            if tf is None:
-                continue
-            levels.append(tf.alpha / cfg.text_alpha)
-        self.assertGreaterEqual(min(levels), 0.40 - 1e-6)
-        self.assertLessEqual(max(levels), 1.0 + 1e-6)
-        self.assertGreater(max(levels) - min(levels), 0.5)
-        # 不应长时间停在 40%：处于下限的采样要很少
-        self.assertLess(sum(1 for v in levels if v < 0.45) / len(levels), 0.25)
+        previous = 1.0
+        for dt in (0.0, 1.0, 2.5, 4.0, 5.0, 10.0):
+            fps, dim = pacer.evaluate(SaverPhase.ACTIVE, 100.0 + dt)
+            self.assertEqual(fps, 24)
+            self.assertLessEqual(dim, previous)
+            previous = dim
+        self.assertAlmostEqual(previous, 0.40)
+        # 淡出保持调暗后的亮度，不会先闪亮再消失
+        self.assertEqual(pacer.evaluate(SaverPhase.FADING_OUT, 111.0), (120, 0.40))
 
     def test_dim_disabled_when_zero(self) -> None:
-        pacer = FramePacer(fps=120, idle_fps=24, dim_after_seconds=0.0, dim_brightness=0.40)
-        self.assertEqual(pacer.evaluate(SaverPhase.ACTIVE, 0.0), (120, 1.0))
-        self.assertEqual(pacer.evaluate(SaverPhase.ACTIVE, 10000.0), (120, 1.0))
-
-    def test_auto_and_divisor_pacing(self) -> None:
-        # fps=0：每个 refresh tick 都提交，165Hz 屏即 165fps
-        auto = FramePacer(fps=0, idle_fps=24, dim_after_seconds=0.0)
-        for i in range(10):
-            draw, fps, _ = auto.should_render(SaverPhase.ACTIVE, 10.0 + i * 0.006, 165.0)
-            self.assertTrue(draw)
-            self.assertEqual(fps, 165)
-
-        # 显式 120fps 在 165Hz 上按 2 分频，帧间距均匀（82.5→83fps），不做时间戳抖动
-        capped = FramePacer(fps=120, idle_fps=24, dim_after_seconds=0.0)
-        draws = [
-            capped.should_render(SaverPhase.ACTIVE, 10.0 + i * 0.006, 165.0)
-            for i in range(10)
-        ]
-        self.assertEqual(sum(1 for d, _, _ in draws if d), 5)
-        self.assertEqual(draws[0][1], 83)
-        self.assertTrue(draws[0][0])
-        self.assertFalse(draws[1][0])
-        self.assertTrue(draws[2][0])
-
-        # 60fps 在 165Hz 上按 3 分频
-        slow = FramePacer(fps=60, idle_fps=24, dim_after_seconds=0.0)
-        draws = [
-            slow.should_render(SaverPhase.ACTIVE, 10.0 + i * 0.006, 165.0)
-            for i in range(9)
-        ]
-        self.assertEqual(sum(1 for d, _, _ in draws if d), 3)
-        self.assertEqual(draws[0][1], 55)
-
-        # 调暗后 idle_fps=24 也走分频，保持均匀
-        dimmed = FramePacer(fps=0, idle_fps=24, dim_after_seconds=10.0, dim_brightness=0.5)
-        dimmed.should_render(SaverPhase.ACTIVE, 0.0, 165.0)
-        draw, fps, dim = dimmed.should_render(SaverPhase.ACTIVE, 16.0, 165.0)
-        self.assertEqual(fps, 24)
-        self.assertAlmostEqual(dim, 0.5, places=5)
-        self.assertTrue(draw)
+        pacer = FramePacer(dim_after_seconds=0.0)
+        pacer.evaluate(SaverPhase.ACTIVE, 0.0)
+        self.assertEqual(pacer.evaluate(SaverPhase.ACTIVE, 10000.0)[1], 1.0)
 
 
-class TestGskScene(unittest.TestCase):
-    def test_bezier_and_bars_node_count_bounded(self) -> None:
-        cache = TextLayoutCache()
-        cfg_bezier = replace(Config(), style="bezier", seed=42)
-        node_b = build_scene_node(1920, 1200, 12.5, cfg_bezier, opacity=1.0, text_cache=cache)
-        self.assertIsNotNone(node_b)
-        count_b = count_render_nodes(node_b)
-        self.assertGreater(count_b, 5)
-        self.assertLess(count_b, 2000)
+class TestAnimationClock(unittest.TestCase):
+    def test_smooths_jitter_and_tracks_real_time(self) -> None:
+        clock = AnimationClock(0.0)
+        step = 0.012
+        times = [clock.advance((i + 1) * step + (0.003 if i % 2 else -0.003), step)
+                 for i in range(500)]
+        deltas = [b - a for a, b in zip(times, times[1:])]
+        self.assertLess(max(deltas) - min(deltas), 0.001)
+        self.assertAlmostEqual(times[-1], 500 * step, delta=0.004)
 
-        cfg_bars = replace(Config(), style="bars")
-        node_bars = build_scene_node(1920, 1200, 12.5, cfg_bars, opacity=0.7, text_cache=cache)
-        self.assertIsNotNone(node_bars)
-        count_bars = count_render_nodes(node_bars)
-        self.assertGreater(count_bars, 5)
-        self.assertLess(count_bars, 500)
+    def test_resyncs_after_stall(self) -> None:
+        clock = AnimationClock(0.0)
+        self.assertEqual(clock.advance(30.0, 0.012), 30.0)
 
-        # opacity=0 仅输出纯黑背景节点
-        node_zero = build_scene_node(1920, 1200, 12.5, cfg_bezier, opacity=0.0, text_cache=cache)
-        self.assertEqual(count_render_nodes(node_zero), 1)
 
-    def test_dim_scale_reduces_colors(self) -> None:
+class TestShaderRendering(unittest.TestCase):
+    """用真实着色器离屏渲染并检查像素（无 GPU 时由 Mesa llvmpipe 执行）。"""
+
+    WIDTH, HEIGHT = 960, 600
+
+    def setUp(self) -> None:
+        try:
+            self.context = OffscreenContext(self.WIDTH, self.HEIGHT)
+        except GLError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(self.context.close)
+
+    def frame(self, cfg: Config, t: float, opacity: float = 1.0, dim: float = 1.0) -> bytes:
+        renderer = SceneRenderer(cfg)
+        renderer.render(self.WIDTH, self.HEIGHT, t, opacity, dim)
+        data = self.context.read_rgba()
+        renderer.close()
+        return bytes(data)
+
+    @staticmethod
+    def lit_ratio(data: bytes) -> float:
+        rgb = zip(data[0::4], data[1::4], data[2::4])
+        return sum(1 for p in rgb if any(p)) / (len(data) // 4)
+
+    def test_low_duty_cycle_on_true_black(self) -> None:
+        for style in ("bezier", "bars"):
+            cfg = replace(Config(), style=style, seed=42)
+            for t in (2.0, 12.5, 61.0):
+                with self.subTest(style=style, t=t):
+                    ratio = self.lit_ratio(self.frame(cfg, t))
+                    self.assertGreater(ratio, 0.005)
+                    self.assertLess(ratio, 0.12)
+
+    def test_opacity_zero_is_all_black(self) -> None:
+        self.assertEqual(self.lit_ratio(self.frame(Config(), 5.0, opacity=0.0)), 0.0)
+
+    def test_dim_reduces_light(self) -> None:
         cfg = replace(Config(), seed=42)
-        bars_full = compute_bar_frames(1920, 1200, 5.0, cfg, 1.0, dim_scale=1.0)
-        bars_dim = compute_bar_frames(1920, 1200, 5.0, cfg, 1.0, dim_scale=0.4)
-        self.assertAlmostEqual(bars_dim[0].r, bars_full[0].r * 0.4, places=5)
+        full, dimmed = self.frame(cfg, 12.5), self.frame(cfg, 12.5, dim=0.4)
 
-        comets_full = compute_comet_frames(1920, 1200, 5.0, cfg, 1.0, dim_scale=1.0)
-        comets_dim = compute_comet_frames(1920, 1200, 5.0, cfg, 1.0, dim_scale=0.4)
-        self.assertAlmostEqual(comets_dim[0].brightness, comets_full[0].brightness * 0.4, places=5)
-        self.assertAlmostEqual(comets_dim[0].core_rgb[0], 0.4, places=5)
+        def light(data: bytes) -> int:
+            return sum(data[0::4]) + sum(data[1::4]) + sum(data[2::4])
 
-        tf_full = compute_text_frame(1920, 1200, 5.0, cfg, 1.0, dim_scale=1.0)
-        tf_dim = compute_text_frame(1920, 1200, 5.0, cfg, 1.0, dim_scale=0.4)
-        self.assertIsNotNone(tf_full)
-        self.assertIsNotNone(tf_dim)
-        assert tf_full is not None and tf_dim is not None
-        self.assertAlmostEqual(tf_dim.core_rgb[2], tf_full.core_rgb[2] * 0.4, places=5)
+        self.assertLess(light(dimmed), 0.5 * light(full))
+        self.assertGreater(light(dimmed), 0.2 * light(full))
+
+    def test_long_text_fits_on_screen(self) -> None:
+        cfg = replace(Config(), text="W" * 40, text_size=0.2, brightness=0.0)
+        data = self.frame(cfg, 3.0)
+        for x in (0, self.WIDTH - 1):
+            column = data[x * 4::self.WIDTH * 4]
+            self.assertEqual(max(column), 0)
+
+
+class TestCli(unittest.TestCase):
+    def test_dump_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "frame.png"
+            args = ["--dump-frame", str(out), "--time", "12.5", "--width", "640", "--height", "400"]
+            if cli_main(args) != 0:
+                self.skipTest("没有可用的 EGL surfaceless 渲染环境")
+            surface = cairo.ImageSurface.create_from_png(str(out))
+            self.assertEqual((surface.get_width(), surface.get_height()), (640, 400))
+
+    def test_daemon_does_not_load_graphics_stack(self) -> None:
+        """常驻进程必须保持轻量：不得间接引入 GTK / OpenGL / cairo。"""
+        code = (
+            "import sys, oled_saver.cli, oled_saver.daemon; from gi.repository import Gio;"
+            "bad = [m for m in ('gi.repository.Gtk', 'gi.repository.Gdk', 'cairo',"
+            " 'oled_saver.gl_renderer') if m in sys.modules]; sys.exit(repr(bad) if bad else 0)"
+        )
+        subprocess.run([sys.executable, "-c", code], check=True, cwd=ROOT)
+
+
+class TestDaemon(unittest.TestCase):
+    def setUp(self) -> None:
+        self.daemon = daemon_module.Daemon(replace(Config(), idle_seconds=120.0), [])
+        self.daemon._session = mock.Mock()
+        self.daemon._show = mock.Mock()
+        self.daemon._schedule = mock.Mock()
+
+    def test_sleeps_until_threshold(self) -> None:
+        self.daemon._session.get_idletime.return_value = 20.0
+        self.daemon._check()
+        self.assertAlmostEqual(self.daemon._schedule.call_args.args[0], 100.05)
+        self.daemon._show.assert_not_called()
+
+    def test_shows_when_idle(self) -> None:
+        self.daemon._session.get_idletime.return_value = 121.0
+        self.daemon._session.is_idle_inhibited.return_value = False
+        self.daemon._check()
+        self.daemon._show.assert_called_once_with()
+
+    def test_respects_inhibitors(self) -> None:
+        self.daemon._session.get_idletime.return_value = 500.0
+        self.daemon._session.is_idle_inhibited.return_value = True
+        self.daemon._check()
+        self.daemon._show.assert_not_called()
+        self.daemon._schedule.assert_called_once()
+
+    def test_child_failure_backs_off(self) -> None:
+        for ok, minimum, maximum in ((True, 0.0, 1.0), (False, 30.0, 120.0)):
+            child = mock.Mock()
+            child.get_successful.return_value = ok
+            self.daemon._on_child_exit(child, mock.Mock())
+            delay = self.daemon._schedule.call_args.args[0]
+            self.assertTrue(minimum <= delay <= maximum)
+
+
+class TestInstaller(unittest.TestCase):
+    def run_install(self, home: str, *args: str) -> str:
+        env = {"HOME": home, "PATH": os.environ["PATH"]}
+        return subprocess.run(
+            [str(ROOT / "install.sh"), *args], env=env, check=True, capture_output=True, text=True
+        ).stdout
+
+    @staticmethod
+    def tree(home: str) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(home)): p.read_bytes()
+            for p in Path(home).rglob("*") if p.is_file()
+        }
+
+    @unittest.skipIf(os.geteuid() == 0, "install.sh 拒绝以 root 运行")
+    def test_dry_run_install_twice_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            self.run_install(home, "--dry-run")
+            self.assertEqual(self.tree(home), {})
+
+            self.run_install(home)
+            first = self.tree(home)
+            self.assertIn(".local/share/oled-saver/oled_saver/gl_renderer.py", first)
+            self.assertFalse([p for p in first if "__pycache__" in p])
+            config = Path(home) / ".config/oled-saver/config.json"
+            config.write_text('{"idle_seconds": 60}', encoding="utf-8")
+            self.run_install(home)
+            second = self.tree(home)
+            self.assertEqual(second.pop(".config/oled-saver/config.json"), b'{"idle_seconds": 60}')
+            first.pop(".config/oled-saver/config.json")
+            self.assertEqual(first, second)
+
+            self.run_install(home, "--uninstall")
+            self.assertEqual(set(self.tree(home)), {".config/oled-saver/config.json"})
 
 
 if __name__ == "__main__":

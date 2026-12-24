@@ -1,193 +1,99 @@
-"""GNOME Mutter IdleMonitor 与 SessionManager D-Bus 封装。"""
+"""GNOME 空闲查询、空闲抑制与通知勿扰的封装（只依赖 Gio，不加载 GTK）。"""
 
 from __future__ import annotations
 
 import sys
-from typing import Callable
 
 from gi.repository import Gio, GLib
 
-IDLE_BUS_NAME = "org.gnome.Mutter.IdleMonitor"
-IDLE_OBJECT_PATH = "/org/gnome/Mutter/IdleMonitor/Core"
-IDLE_INTERFACE = "org.gnome.Mutter.IdleMonitor"
-
-SESSION_BUS_NAME = "org.gnome.SessionManager"
-SESSION_OBJECT_PATH = "/org/gnome/SessionManager"
-SESSION_INTERFACE = "org.gnome.SessionManager"
-
-# org.gnome.SessionManager Inhibit flags: 8 = Inhibit the session being marked as idle
+# org.gnome.SessionManager Inhibit flags: 8 = 禁止会话进入空闲
 INHIBIT_IDLE_FLAG = 8
 
+IDLE_BUS_NAME = "org.gnome.Mutter.IdleMonitor"
 
-class GnomeSessionHelper:
-    """封装 GNOME 空闲监控与会话空闲抑制。"""
+_IDLE = (
+    IDLE_BUS_NAME,
+    "/org/gnome/Mutter/IdleMonitor/Core",
+    "org.gnome.Mutter.IdleMonitor",
+)
+_SESSION = (
+    "org.gnome.SessionManager",
+    "/org/gnome/SessionManager",
+    "org.gnome.SessionManager",
+)
 
+
+class GnomeSession:
     def __init__(self, app_id: str) -> None:
         self._app_id = app_id
         self._bus: Gio.DBusConnection | None = None
-        self._signal_sub_id: int | None = None
-        self._watch_id: int | None = None
-        self._inhibit_cookie: int | None = None
-        self._on_idle: Callable[[], None] | None = None
+        self._cookie: int | None = None
 
-    def connect(self) -> None:
+    def _call(
+        self, target: tuple[str, str, str], method: str, args: GLib.Variant | None = None
+    ) -> tuple:
         if self._bus is None:
             self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-
-    def start_idle_watch(self, idle_seconds: float, on_idle: Callable[[], None]) -> int:
-        """注册空闲监控；触发后自动回调 on_idle。"""
-        self.connect()
-        assert self._bus is not None
-        self.stop_idle_watch()
-
-        self._on_idle = on_idle
-        if self._signal_sub_id is None:
-            self._signal_sub_id = self._bus.signal_subscribe(
-                IDLE_BUS_NAME,
-                IDLE_INTERFACE,
-                "WatchFired",
-                IDLE_OBJECT_PATH,
-                None,
-                Gio.DBusSignalFlags.NONE,
-                self._handle_watch_fired,
-            )
-
-        interval_ms = max(1000, int(round(idle_seconds * 1000)))
-        res = self._bus.call_sync(
-            IDLE_BUS_NAME,
-            IDLE_OBJECT_PATH,
-            IDLE_INTERFACE,
-            "AddIdleWatch",
-            GLib.Variant("(t)", (interval_ms,)),
-            GLib.VariantType("(u)"),
-            Gio.DBusCallFlags.NONE,
-            5000,
-            None,
+        result = self._bus.call_sync(
+            *target, method, args, None, Gio.DBusCallFlags.NONE, 3000, None
         )
-        watch_id = int(res.unpack()[0])
-        self._watch_id = watch_id
-        return watch_id
-
-    def stop_idle_watch(self) -> None:
-        if self._bus is not None and self._watch_id is not None:
-            try:
-                self._bus.call_sync(
-                    IDLE_BUS_NAME,
-                    IDLE_OBJECT_PATH,
-                    IDLE_INTERFACE,
-                    "RemoveWatch",
-                    GLib.Variant("(u)", (self._watch_id,)),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    3000,
-                    None,
-                )
-            except GLib.Error:
-                pass
-            self._watch_id = None
-
-    def _handle_watch_fired(
-        self,
-        _conn: Gio.DBusConnection,
-        _sender: str,
-        _path: str,
-        _iface: str,
-        _signal: str,
-        params: GLib.Variant,
-    ) -> None:
-        fired_id = int(params.unpack()[0])
-        if self._watch_id is not None and fired_id == self._watch_id:
-            cb = self._on_idle
-            if cb is not None:
-                cb()
+        return result.unpack()
 
     def get_idletime(self) -> float:
         """返回当前空闲时间（秒）。"""
-        self.connect()
-        assert self._bus is not None
-        res = self._bus.call_sync(
-            IDLE_BUS_NAME,
-            IDLE_OBJECT_PATH,
-            IDLE_INTERFACE,
-            "GetIdletime",
-            None,
-            GLib.VariantType("(t)"),
-            Gio.DBusCallFlags.NONE,
-            3000,
-            None,
-        )
-        return float(res.unpack()[0]) / 1000.0
+        return self._call(_IDLE, "GetIdletime")[0] / 1000.0
 
     def is_idle_inhibited(self) -> bool:
-        """检查是否已有其它程序持有 GNOME idle inhibit（flag=8）。"""
+        """是否已有其它程序（如视频播放器）抑制空闲。"""
         try:
-            self.connect()
-            assert self._bus is not None
-            res = self._bus.call_sync(
-                SESSION_BUS_NAME,
-                SESSION_OBJECT_PATH,
-                SESSION_INTERFACE,
-                "IsInhibited",
-                GLib.Variant("(u)", (INHIBIT_IDLE_FLAG,)),
-                GLib.VariantType("(b)"),
-                Gio.DBusCallFlags.NONE,
-                3000,
-                None,
+            return bool(
+                self._call(_SESSION, "IsInhibited", GLib.Variant("(u)", (INHIBIT_IDLE_FLAG,)))[0]
             )
-            return bool(res.unpack()[0])
         except GLib.Error as exc:
             print(f"oled-saver: 查询 SessionManager.IsInhibited 失败: {exc}", file=sys.stderr)
             return False
 
-    def inhibit_idle(self, reason: str = "oled-saver") -> int | None:
-        """在屏保展示期间抑制 GNOME 熄屏/锁屏。"""
-        if self._inhibit_cookie is not None:
-            return self._inhibit_cookie
+    def inhibit_idle(self) -> None:
+        """抑制熄屏/锁屏；进程异常退出时 SessionManager 会随 D-Bus 断开自动释放。"""
+        if self._cookie is not None:
+            return
+        args = GLib.Variant("(susu)", (self._app_id, 0, "oled-saver", INHIBIT_IDLE_FLAG))
         try:
-            self.connect()
-            assert self._bus is not None
-            res = self._bus.call_sync(
-                SESSION_BUS_NAME,
-                SESSION_OBJECT_PATH,
-                SESSION_INTERFACE,
-                "Inhibit",
-                GLib.Variant("(susu)", (self._app_id, 0, reason, INHIBIT_IDLE_FLAG)),
-                GLib.VariantType("(u)"),
-                Gio.DBusCallFlags.NONE,
-                3000,
-                None,
-            )
-            self._inhibit_cookie = int(res.unpack()[0])
-            return self._inhibit_cookie
+            self._cookie = self._call(_SESSION, "Inhibit", args)[0]
         except GLib.Error as exc:
             print(f"oled-saver: 调用 SessionManager.Inhibit 失败: {exc}", file=sys.stderr)
-            return None
 
     def uninhibit_idle(self) -> None:
-        """释放之前持有的 idle inhibit cookie。"""
-        if self._inhibit_cookie is None or self._bus is None:
-            self._inhibit_cookie = None
+        if self._cookie is None:
             return
-        cookie = self._inhibit_cookie
-        self._inhibit_cookie = None
+        cookie, self._cookie = self._cookie, None
         try:
-            self._bus.call_sync(
-                SESSION_BUS_NAME,
-                SESSION_OBJECT_PATH,
-                SESSION_INTERFACE,
-                "Uninhibit",
-                GLib.Variant("(u)", (cookie,)),
-                None,
-                Gio.DBusCallFlags.NONE,
-                3000,
-                None,
-            )
+            self._call(_SESSION, "Uninhibit", GLib.Variant("(u)", (cookie,)))
         except GLib.Error as exc:
             print(f"oled-saver: 调用 SessionManager.Uninhibit 失败: {exc}", file=sys.stderr)
 
-    def close(self) -> None:
-        self.stop_idle_watch()
-        self.uninhibit_idle()
-        if self._bus is not None and self._signal_sub_id is not None:
-            self._bus.signal_unsubscribe(self._signal_sub_id)
-            self._signal_sub_id = None
+
+class NotificationGuard:
+    """展示期间临时关闭通知横幅，结束时恢复原值。"""
+
+    SCHEMA = "org.gnome.desktop.notifications"
+
+    def __init__(self) -> None:
+        self._settings: Gio.Settings | None = None
+
+    def engage(self) -> None:
+        source = Gio.SettingsSchemaSource.get_default()
+        if self._settings is not None or source is None or not source.lookup(self.SCHEMA, True):
+            return
+        settings = Gio.Settings.new(self.SCHEMA)
+        # 原本就是关闭状态时无需改动，也就不需要恢复
+        if settings.get_boolean("show-banners"):
+            settings.set_boolean("show-banners", False)
+            self._settings = settings
+
+    def release(self) -> None:
+        if self._settings is None:
+            return
+        self._settings.set_boolean("show-banners", True)
+        Gio.Settings.sync()
+        self._settings = None
