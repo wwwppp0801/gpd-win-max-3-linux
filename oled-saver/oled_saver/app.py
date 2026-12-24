@@ -43,6 +43,7 @@ class SaverWindow(Gtk.ApplicationWindow):
         )
         self._renderer: SceneRenderer | None = None
         self._monitor: Gdk.Monitor | None = None
+        self._fb_size: tuple[int, int] = (0, 0)
         self._wake_id = 0
         self._next_wake = 0.0
         self._pointer_origin: tuple[float, float] | None = None
@@ -55,6 +56,7 @@ class SaverWindow(Gtk.ApplicationWindow):
         self._area.set_required_version(3, 0)
         self._area.connect("realize", self._on_realize)
         self._area.connect("unrealize", self._on_unrealize)
+        self._area.connect("resize", self._on_resize)
         self._area.connect("render", self._on_render)
         # 不要套 Gtk.GraphicsOffload：GTK 4.22 的 subsurface 路径每帧泄漏约 400 字节
         self.set_child(self._area)
@@ -114,6 +116,11 @@ class SaverWindow(Gtk.ApplicationWindow):
             self._renderer.close()
             self._renderer = None
 
+    def _on_resize(self, _area: Gtk.GLArea, width: int, height: int) -> None:
+        # Gtk.GLArea 的 FBO 尺寸由 GTK 决定（分数缩放下通常按整数 scale_factor 分配），
+        # 不能用 surface.get_scale() 估算，否则右侧/边缘会留黑。
+        self._fb_size = (width, height)
+
     def _on_render(self, area: Gtk.GLArea, _context: Gdk.GLContext) -> bool:
         if self._renderer is None:
             return True
@@ -126,11 +133,11 @@ class SaverWindow(Gtk.ApplicationWindow):
         divisor = self._pacer.divisor(fps, refresh)
         t = self._clock.advance(now, divisor / refresh) - self._start_time
 
-        scale = self.get_surface().get_scale()
-        self._renderer.render(
-            round(area.get_width() * scale), round(area.get_height() * scale),
-            t, self._state.opacity, dim,
-        )
+        width, height = self._fb_size
+        if width <= 0 or height <= 0:
+            scale = area.get_scale_factor()
+            width, height = area.get_width() * scale, area.get_height() * scale
+        self._renderer.render(width, height, t, self._state.opacity, dim)
         if not self._wake_id:
             self._schedule_wake(divisor, 1.0 / refresh)
         return True
